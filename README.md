@@ -91,16 +91,21 @@ sudo -u giveitaccess ssh-keygen -t ed25519 -N "" -f /var/lib/giveitaccess/.ssh/i
 
 ## Tell your agent
 
-Put this in the instruction file of your agent (`AGENTS.md`, `CLAUDE.md` or a system prompt):
+The repository has a skill that teaches an agent to use `gia`: [skills/giveitaccess/SKILL.md](skills/giveitaccess/SKILL.md).
+
+Paste this line into your agent. It works with an agent that supports skills, such as Claude Code:
 
 ```text
-To reach servers, devices and APIs, use the `gia` command. Do not use ssh, curl or stored keys directly.
-- `gia status --actions` shows the actions, their parameters and the active grants.
-- `gia run ACTION name=value ...` runs one action. The answer is JSON.
-- Exit code 3 means that a person must approve. For a task with more than one change, first run
-  `gia request-grant --actions 'PATTERN' --targets NAME --minutes N --reason "..." --wait 300`.
-- If a request is denied, stop and tell the user. Do not look for a different way.
+Add this skill to my personal skills: https://github.com/raiz-toff/GiveItAccess/tree/main/skills/giveitaccess
 ```
+
+Or copy it yourself. This command is for Claude Code. Other agents use a different skills folder.
+
+```bash
+mkdir -p ~/.claude/skills/giveitaccess && curl -fsSL https://raw.githubusercontent.com/raiz-toff/GiveItAccess/main/skills/giveitaccess/SKILL.md -o ~/.claude/skills/giveitaccess/SKILL.md
+```
+
+If your agent has no skills, put the content of that file in its instruction file (`AGENTS.md`, `CLAUDE.md` or a system prompt).
 
 Then remove the direct ways: keys without a passphrase, tokens in `.env` files, and tool permissions that allow `ssh` or `curl` without a question. The broker protects only what goes through it.
 

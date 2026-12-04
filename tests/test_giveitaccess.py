@@ -267,3 +267,11 @@ def test_socket_round_trip_with_the_command(tmp_path, capsys, monkeypatch):
         server.shutdown()
         server.server_close()
         sock.unlink(missing_ok=True)
+
+
+def test_skill_file_has_a_name_and_a_description():
+    text = (Path(__file__).resolve().parents[1] / "skills" / "giveitaccess" / "SKILL.md").read_text()
+    head = text.split("---")[1]
+    assert "name: giveitaccess" in head and "description: " in head
+    for command in ("gia status --actions", "gia run ", "gia request-grant ", "gia result "):
+        assert command in text
