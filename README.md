@@ -2,6 +2,12 @@
 
 GiveItAccess is a small broker that sits between an AI agent and your systems. The agent can read at once. A change waits until you approve it, or until you give access for a fixed time. The agent never holds a password, a token or a key.
 
+**Start with your agent.** Paste this line into an agent that supports skills. The skill tells the agent how to set up GiveItAccess with you and how to use it.
+
+```text
+Add this skill to my personal skills: https://github.com/raiz-toff/GiveItAccess/tree/main/skills/giveitaccess
+```
+
 ![The GiveItAccess window with two requests that wait for a decision](docs/window.png)
 
 > **Status:** version 0.1, an early release. It was tested on one computer with Ubuntu 26.10 and GNOME. Read the code before you trust it with something important.
@@ -93,13 +99,7 @@ sudo -u giveitaccess ssh-keygen -t ed25519 -N "" -f /var/lib/giveitaccess/.ssh/i
 
 The repository has a skill that teaches an agent to use `gia`: [skills/giveitaccess/SKILL.md](skills/giveitaccess/SKILL.md).
 
-Paste this line into your agent. It works with an agent that supports skills, such as Claude Code:
-
-```text
-Add this skill to my personal skills: https://github.com/raiz-toff/GiveItAccess/tree/main/skills/giveitaccess
-```
-
-Or copy it yourself. This command is for Claude Code. Other agents use a different skills folder.
+The line at the top of this page asks your agent to add it. You can also copy it yourself. This command is for Claude Code. Other agents use a different skills folder.
 
 ```bash
 mkdir -p ~/.claude/skills/giveitaccess && curl -fsSL https://raw.githubusercontent.com/raiz-toff/GiveItAccess/main/skills/giveitaccess/SKILL.md -o ~/.claude/skills/giveitaccess/SKILL.md
