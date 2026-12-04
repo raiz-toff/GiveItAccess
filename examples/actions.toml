@@ -1,0 +1,50 @@
+# The actions that callers can ask for. Only root can change this file.
+# The broker reads a changed file again. A file with an error is ignored
+# until you correct it, and the last good actions stay active.
+#
+# access  "read": runs at once.  "write": needs a grant or an approval.
+# argv    The command, one list item per argument. No shell reads it.
+#         {name} is replaced with the value of the parameter "name".
+# params  One pattern for each parameter. The full value must match.
+#         A parameter named "target" is special: a grant can name targets.
+# secrets Names of secrets. The broker puts each value in the environment
+#         of this one command. Set the values in the GiveItAccess window.
+
+[actions."demo.uptime"]
+about = "Show how long this computer has been running"
+access = "read"
+argv = ["uptime"]
+
+[actions."demo.echo"]
+about = "A harmless write action, to try the approval flow"
+access = "write"
+argv = ["echo", "changed:", "{text}"]
+params.text = "[A-Za-z0-9 _.-]{1,80}"
+
+# --- Examples to adapt. Remove the '#' marks and change the names. ---
+
+# A read on a server over SSH. Put the SSH key of the broker user in
+# /var/lib/giveitaccess/.ssh and add the public key to the server.
+# [actions."server.containers"]
+# about = "List containers"
+# access = "read"
+# argv = ["ssh", "-o", "BatchMode=yes", "deploy@{target}", "docker", "ps"]
+# params.target = "web1\\.example\\.com|web2\\.example\\.com"
+
+# A write on a server. The service name can only be one of three words.
+# [actions."server.restart"]
+# about = "Restart one service"
+# access = "write"
+# argv = ["ssh", "-o", "BatchMode=yes", "deploy@{target}", "sudo", "systemctl", "restart", "{service}"]
+# params.target = "web1\\.example\\.com|web2\\.example\\.com"
+# params.service = "nginx|app|worker"
+
+# A call to an HTTP API with a token. The script reads the token from the
+# environment, so the caller never sees it. See examples/scripts/api-get.sh.
+# [actions."api.get"]
+# about = "GET one path of the API"
+# access = "read"
+# argv = ["/etc/giveitaccess/scripts/api-get.sh", "{path}"]
+# params.path = "/[a-z0-9/_-]{0,100}"
+# secrets = ["API_TOKEN"]
+# env = { API_URL = "https://api.example.com" }

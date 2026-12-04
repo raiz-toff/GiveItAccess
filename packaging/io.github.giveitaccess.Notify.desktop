@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=GiveItAccess notifier
+Comment=Shows a notification when an agent asks for access
+Exec=env PYTHONPATH=/opt/giveitaccess /usr/bin/python3 -m giveitaccess.notify
+Icon=dialog-password
+NoDisplay=true

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GiveItAccess
+Comment=Approve requests from agents and manage their access
+Exec=env PYTHONPATH=/opt/giveitaccess /usr/bin/python3 -m giveitaccess.window
+Icon=dialog-password
+Categories=System;Security;
+Terminal=false
+StartupWMClass=io.github.giveitaccess.Window

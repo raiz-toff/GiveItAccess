@@ -1,0 +1,25 @@
+[Unit]
+Description=GiveItAccess broker
+After=network-online.target
+
+[Service]
+User=giveitaccess
+Group=giveitaccess
+ExecStart=/usr/bin/python3 -m giveitaccess.server --config /etc/giveitaccess/config.toml
+Environment=PYTHONPATH=/opt/giveitaccess PYTHONDONTWRITEBYTECODE=1
+RuntimeDirectory=giveitaccess
+RuntimeDirectoryMode=0755
+StateDirectory=giveitaccess
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
