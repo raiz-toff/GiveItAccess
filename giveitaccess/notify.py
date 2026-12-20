@@ -35,12 +35,13 @@ def show(item: dict[str, Any]) -> None:
     try:
         proc = subprocess.run(
             ["notify-send", "--app-name=GiveItAccess", "--icon=dialog-password", "--urgency=critical",
-             "--action=review=Review", "--", title, str(item.get("summary", ""))[:300]],
+             "--action=default=Open", "--action=review=Review", "--", title, str(item.get("summary", ""))[:300]],
             capture_output=True, text=True)
     except OSError:
         return
-    if proc.stdout.strip() == "review":
-        subprocess.Popen(WINDOW, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    if proc.stdout.strip() in ("default", "review"):
+        subprocess.Popen([*WINDOW, "--page=requests"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
 
 
 def run(poll: Callable[[], dict[str, Any]], notify: Callable[[dict[str, Any]], None],

@@ -40,6 +40,8 @@ class Action:
     timeout: int
     allow_leading_dash: bool = False
     env: dict[str, str] = field(default_factory=dict)
+    plain: tuple[str, ...] = ()
+    labels: dict[str, str] = field(default_factory=dict)
 
     def build(self, values: Any) -> tuple[list[str], dict[str, str]]:
         """Check ``values`` and return (command line, the values that were used)."""
@@ -78,7 +80,7 @@ def _action(name: str, raw: Any) -> Action:
         raise ConfigError(f"action name {name!r} is not valid")
     if not isinstance(raw, dict):
         raise fail("must be a table")
-    unknown = set(raw) - {"about", "access", "argv", "params", "defaults", "secrets", "timeout",
+    unknown = set(raw) - {"about", "access", "argv", "params", "defaults", "secrets", "plain", "labels", "timeout",
                           "allow_leading_dash", "env"}
     if unknown:
         raise fail(f"unknown keys {sorted(unknown)}")
@@ -111,6 +113,17 @@ def _action(name: str, raw: Any) -> Action:
         raise fail("'secrets' must be a list of names such as API_TOKEN")
     if RESERVED_ENV & set(secrets) or any(s.startswith("LD_") for s in secrets):
         raise fail("a secret must not use a reserved environment name")
+    plain = raw.get("plain") or []
+    if not (isinstance(plain, list) and all(isinstance(s, str) and SECRET.fullmatch(s) for s in plain)):
+        raise fail("'plain' must be a list of names such as API_USER")
+    if RESERVED_ENV & set(plain) or any(s.startswith("LD_") for s in plain):
+        raise fail("a plain value must not use a reserved environment name")
+    if set(secrets) & set(plain):
+        raise fail("a name must not be in both 'secrets' and 'plain'")
+    labels = raw.get("labels") or {}
+    known_values = set(secrets) | set(plain)
+    if not (isinstance(labels, dict) and all(k in known_values and isinstance(v, str) and v for k, v in labels.items())):
+        raise fail("'labels' must map secret or plain names to short text")
     env = raw.get("env") or {}
     if not (isinstance(env, dict) and all(SECRET.fullmatch(str(k)) and isinstance(v, str) and k not in RESERVED_ENV
                                            and not str(k).startswith("LD_") for k, v in env.items())):
@@ -120,7 +133,8 @@ def _action(name: str, raw: Any) -> Action:
         raise fail("'timeout' must be 1 to 86400 seconds")
     return Action(name=name, about=str(raw.get("about", "")), access=access, argv=tuple(argv), params=params,
                   defaults=dict(defaults), secrets=tuple(secrets), timeout=timeout,
-                  allow_leading_dash=bool(raw.get("allow_leading_dash", False)), env=dict(env))
+                  allow_leading_dash=bool(raw.get("allow_leading_dash", False)), env=dict(env),
+                  plain=tuple(plain), labels=dict(labels))
 
 
 def load_actions(path: Path) -> dict[str, Action]:
@@ -131,4 +145,10 @@ def load_actions(path: Path) -> dict[str, Action]:
     actions = data.get("actions")
     if not isinstance(actions, dict) or not actions:
         raise ConfigError(f"{path} has no [actions.<name>] table")
-    return {name: _action(name, raw) for name, raw in actions.items()}
+    loaded = {name: _action(name, raw) for name, raw in actions.items()}
+    secret_names = {s for action in loaded.values() for s in action.secrets}
+    plain_names = {p for action in loaded.values() for p in action.plain}
+    overlap = sorted(secret_names & plain_names)
+    if overlap:
+        raise ConfigError(f"names must not be both secret and plain across actions: {overlap}")
+    return loaded

@@ -158,6 +158,7 @@ class Broker:
         self.runner = runner or run_command
         self.approval_minutes, self.max_grant_minutes = approval_minutes, max_grant_minutes
         self.lock = threading.RLock()
+        self._cond = threading.Condition(self.lock)
         self.state.mkdir(parents=True, exist_ok=True)
         self.secrets = SecretStore(self.state / "secrets", secret_backend)
         self._actions: dict[str, Action] = {}
@@ -183,6 +184,10 @@ class Broker:
 
     def secret_names(self) -> list[str]:
         return sorted({name for action in self.actions().values() for name in action.secrets})
+
+    def plain_names(self) -> list[str]:
+        secrets = set(self.secret_names())
+        return sorted({name for action in self.actions().values() for name in action.plain} - secrets)
 
     # ---- stored state ------------------------------------------------------
     def _load(self, name: str) -> dict[str, Any]:
@@ -229,6 +234,10 @@ class Broker:
             if value is not None:
                 env[name] = value
                 values.append(value)
+        for name in action.plain:
+            value = self.secrets.get(name)
+            if value is not None:
+                env[name] = value
         code, output = self.runner(argv, env, action.timeout)
         for value in sorted(values, key=len, reverse=True):   # a secret never goes back to the caller
             for form in {value, value.strip()}:
@@ -281,12 +290,68 @@ class Broker:
         self._audit(peer, "grant_requested", request=rid, summary=summary)
         return {"ok": False, "status": "approval_required", "request_id": rid}
 
+    def _event_payload(self, rid: str, item: dict[str, Any], event: str) -> dict[str, Any]:
+        now = time.time()
+        payload: dict[str, Any] = {
+            "ok": event == "approved",
+            "event": event,
+            "status": "done" if event == "approved" else event,
+            "request_id": rid,
+            "kind": item["kind"],
+        }
+        if item["kind"] == "grant":
+            req_payload = item["payload"]
+            payload["actions"] = list(req_payload["actions"])
+            payload["targets"] = list(req_payload["targets"])
+            if event == "approved":
+                gid = (item.get("result") or {}).get("grant")
+                grant = self._load("grants").get(gid) if gid else None
+                payload["grant_id"] = gid
+                payload["minutes_left"] = max(0, int((grant["expires"] - now) // 60)) if grant else int(req_payload["minutes"])
+            else:
+                payload["grant_id"] = None
+                payload["minutes_left"] = 0
+        if item.get("result") is not None:
+            payload["result"] = item["result"]
+        return payload
+
     def op_result(self, req: dict[str, Any], peer: Peer) -> dict[str, Any]:
         item = self._load("requests").get(str(req.get("id", "")))
         if not item:
             return {"ok": False, "status": "unknown", "error": "unknown request id"}
         status = "expired" if item["status"] == "pending" and item["expires"] < time.time() else item["status"]
         return {"ok": status == "done", "status": status, "result": item.get("result")}
+
+    def op_wait(self, req: dict[str, Any], peer: Peer) -> dict[str, Any]:
+        rid = str(req.get("id", ""))
+        raw_timeout = req.get("timeout")
+        if raw_timeout is None:
+            timeout = self.approval_minutes * 60
+        elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or raw_timeout < 0:
+            raise RequestError("'timeout' must be a non-negative number of seconds")
+        else:
+            timeout = min(float(raw_timeout), self.approval_minutes * 60 + 60)
+        deadline = time.time() + timeout
+        with self._cond:
+            while True:
+                item = self._load("requests").get(rid)
+                if not item:
+                    return {"ok": False, "event": "unknown", "status": "unknown", "request_id": rid,
+                            "error": "unknown request id"}
+                status = item["status"]
+                if status == "done":
+                    return self._event_payload(rid, item, "approved")
+                if status == "denied":
+                    return self._event_payload(rid, item, "denied")
+                now = time.time()
+                if status == "pending" and item["expires"] <= now:
+                    return self._event_payload(rid, item, "expired")
+                remaining = min(deadline, item["expires"]) - now if status == "pending" else deadline - now
+                if remaining <= 0:
+                    if status == "pending" and item["expires"] <= time.time():
+                        return self._event_payload(rid, item, "expired")
+                    return {"ok": False, "event": "pending", "status": "pending", "request_id": rid}
+                self._cond.wait(timeout=remaining)
 
     # ---- shared ----------------------------------------------------------------
     def _clean_grant(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -331,12 +396,31 @@ class Broker:
                            for k, a in self._load("requests").items()
                            if a["status"] == "pending" and a["expires"] > now]
         users: dict[str, list[str]] = {}
-        for name, action in self.actions().items():
+        plain_users: dict[str, list[str]] = {}
+        labels: dict[str, str] = {}
+        for name, action in sorted(self.actions().items()):
             for secret in action.secrets:
                 users.setdefault(secret, []).append(name)
-        out["secrets"] = [{"name": s, "set": self.secrets.age_days(s) is not None,
-                           "age_days": self.secrets.age_days(s), "used_by": sorted(users[s])}
-                          for s in self.secret_names()]
+            for item in action.plain:
+                plain_users.setdefault(item, []).append(name)
+            for key, label in action.labels.items():
+                labels.setdefault(key, label)
+        out["secrets"] = []
+        for s in self.secret_names():
+            entry: dict[str, Any] = {"name": s, "set": self.secrets.age_days(s) is not None,
+                                     "age_days": self.secrets.age_days(s), "used_by": sorted(users[s])}
+            if s in labels:
+                entry["label"] = labels[s]
+            out["secrets"].append(entry)
+        out["plain"] = []
+        for p in self.plain_names():
+            value = self.secrets.get(p)
+            entry = {"name": p, "set": self.secrets.age_days(p) is not None,
+                     "age_days": self.secrets.age_days(p), "used_by": sorted(plain_users[p]),
+                     "value": value if value is not None else ""}
+            if p in labels:
+                entry["label"] = labels[p]
+            out["plain"].append(entry)
         out["secret_backend"] = self.secrets.backend
         out["actions_error"] = self.actions_error
         log = self.state / "audit.jsonl"
@@ -352,6 +436,8 @@ class Broker:
                 return {"ok": False, "error": "this request is not pending"}
             item["status"] = "running" if approve else "denied"   # used up: it cannot be approved again
             self._save("requests", items)
+            if not approve:
+                self._cond.notify_all()
         self._audit(peer, "approved" if approve else "denied", request=rid, summary=item["summary"])
         if not approve:
             return {"ok": True, "status": "denied"}
@@ -366,10 +452,11 @@ class Broker:
                 result = self._execute(action, argv)
             except RequestError as err:
                 result = {"exit_code": None, "output": str(err)}
-        with self.lock:
+        with self._cond:
             items = self._load("requests")
             items[rid].update(status="done", result=result)
             self._save("requests", items)
+            self._cond.notify_all()
         return {"ok": True, "status": "done", "result": result}
 
     def admin_grant(self, req: dict[str, Any], peer: Peer) -> dict[str, Any]:
@@ -391,12 +478,14 @@ class Broker:
 
     def admin_secret_set(self, req: dict[str, Any], peer: Peer) -> dict[str, Any]:
         name, value = str(req.get("name", "")), req.get("value")
-        if name not in self.secret_names():
-            raise RequestError("no action uses a secret with this name")
+        is_secret = name in self.secret_names()
+        is_plain = name in self.plain_names()
+        if not (is_secret or is_plain):
+            raise RequestError("no action uses a secret or plain value with this name")
         if not isinstance(value, str) or not value or len(value) > 16384:
             raise RequestError("'value' must be text")
         self.secrets.set(name, value)
-        self._audit(peer, "secret_set", name=name)
+        self._audit(peer, "secret_set" if is_secret else "plain_set", name=name)
         return {"ok": True}
 
     def admin_secret_delete(self, req: dict[str, Any], peer: Peer) -> dict[str, Any]:

@@ -10,7 +10,7 @@ Add this skill to my personal skills: https://github.com/raiz-toff/GiveItAccess/
 
 ![The GiveItAccess window with two requests that wait for a decision](docs/window.png)
 
-> **Status:** version 0.1, an early release. It was tested on one computer with Ubuntu 26.10 and GNOME. Read the code before you trust it with something important.
+> **Status:** version 0.2, an early release. It was tested on one computer with Ubuntu 26.10 and GNOME. Read the code before you trust it with something important.
 
 ## The problem
 
@@ -81,7 +81,9 @@ params.service = "nginx|app|worker"
 | `argv` | The command, one list item for each argument. `{name}` takes the value of a parameter. |
 | `params` | One pattern for each parameter. The full value must match. |
 | `defaults` | Values for parameters that the caller does not give. |
-| `secrets` | Names of secrets. Each value goes into the environment of this command only. |
+| `secrets` | Names of secrets. Each value goes into the environment of this command only and is never shown. |
+| `plain` | Names of values set in the window that are not secret, such as a username. They show as normal text and can be read back. |
+| `labels` | Optional short labels for `secrets` and `plain` values shown in the window, such as `{ API_USER = "Username" }`. |
 | `env` | Fixed environment values that are not secret, such as a URL. |
 | `timeout` | Seconds before the broker stops the command. The default is 120. |
 

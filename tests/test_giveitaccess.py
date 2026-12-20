@@ -133,6 +133,39 @@ def test_caller_can_ask_for_a_grant_and_a_person_approves_it(tmp_path):
     assert len(grants) == 1 and 28 <= grants[0]["minutes_left"] <= 30
 
 
+def test_wait_receives_immediate_grant_approved_event(tmp_path):
+    broker = make(tmp_path, admin=True)
+    rid = broker.handle({"op": "request_grant", "actions": ["demo.*"], "targets": ["web1"], "minutes": 30}, ME)["request_id"]
+    out: dict = {}
+    waiter = threading.Thread(target=lambda: out.update(broker.handle({"op": "wait", "id": rid, "timeout": 5}, ME)))
+    waiter.start()
+    decided = broker.handle({"op": "admin.decide", "id": rid, "approve": True}, ME)
+    waiter.join(timeout=3)
+    assert not waiter.is_alive()
+    assert out["ok"] is True and out["event"] == "approved" and out["status"] == "done"
+    assert out["request_id"] == rid and out["grant_id"] == decided["result"]["grant"]
+    assert out["actions"] == ["demo.*"] and out["targets"] == ["web1"]
+    assert 28 <= out["minutes_left"] <= 30
+
+
+def test_wait_reports_denied_and_expired_grant_events(tmp_path):
+    import time as real
+    broker = make(tmp_path, admin=True)
+    rid_deny = broker.handle({"op": "request_grant", "actions": ["demo.*"], "targets": ["web1"], "minutes": 10}, ME)["request_id"]
+    broker.handle({"op": "admin.decide", "id": rid_deny, "approve": False}, ME)
+    denied = broker.handle({"op": "wait", "id": rid_deny, "timeout": 1}, ME)
+    assert denied["ok"] is False and denied["event"] == "denied" and denied["status"] == "denied"
+    assert denied["grant_id"] is None and denied["minutes_left"] == 0
+
+    rid_exp = broker.handle({"op": "request_grant", "actions": ["demo.*"], "targets": ["web1"], "minutes": 10}, ME)["request_id"]
+    reqs = broker._load("requests")
+    reqs[rid_exp]["expires"] = real.time() - 1
+    broker._save("requests", reqs)
+    expired = broker.handle({"op": "wait", "id": rid_exp, "timeout": 1}, ME)
+    assert expired["ok"] is False and expired["event"] == "expired" and expired["status"] == "expired"
+    assert expired["grant_id"] is None and expired["minutes_left"] == 0
+
+
 @pytest.mark.parametrize("bad", [
     {"actions": ["demo.*"], "minutes": 100000},
     {"actions": ["demo.read"], "minutes": 5},          # a read action needs no grant
@@ -181,9 +214,42 @@ def test_secret_reaches_only_its_action_and_never_the_caller(tmp_path):
     assert "API_TOKEN" not in seen
     overview = broker.handle({"op": "admin.overview"}, ME)
     assert overview["secrets"] == [{"name": "API_TOKEN", "set": True, "age_days": 0, "used_by": ["api.get"]}]
+    assert overview["plain"] == []
     assert "s3cret-value" not in json.dumps(overview)
     assert broker.handle({"op": "admin.secret_set", "name": "PATH", "value": "x"}, ME)["ok"] is False
     assert oct((tmp_path / "state" / "secrets" / "API_TOKEN.plain").stat().st_mode & 0o777) == "0o600"
+
+
+def test_plain_value_reaches_only_its_action_and_can_be_read_back(tmp_path):
+    text = '''
+[actions."api.auth"]
+access = "read"
+argv = ["sh", "-c", "printf %s:%s \\"$API_USER\\" \\"$API_TOKEN\\""]
+plain = ["API_USER"]
+secrets = ["API_TOKEN"]
+labels = { API_USER = "Username", API_TOKEN = "Password" }
+
+[actions."other.read"]
+access = "read"
+argv = ["true"]
+'''
+    broker = make(tmp_path, admin=True, text=text)
+    assert broker.handle({"op": "admin.secret_set", "name": "API_USER", "value": "alice"}, ME)["ok"]
+    assert broker.handle({"op": "admin.secret_set", "name": "API_TOKEN", "value": "s3cret-pass"}, ME)["ok"]
+    out = run(broker, "api.auth")
+    assert out["output"] == "alice:[secret]"
+    seen = {}
+    broker.runner = lambda argv, env, timeout: seen.update(env) or (0, "")
+    run(broker, "other.read")
+    assert "API_USER" not in seen and "API_TOKEN" not in seen
+    overview = broker.handle({"op": "admin.overview"}, ME)
+    assert overview["plain"] == [
+        {"name": "API_USER", "set": True, "age_days": 0, "used_by": ["api.auth"], "value": "alice", "label": "Username"}
+    ]
+    assert overview["secrets"] == [
+        {"name": "API_TOKEN", "set": True, "age_days": 0, "used_by": ["api.auth"], "label": "Password"}
+    ]
+    assert "s3cret-pass" not in json.dumps(overview)
 
 
 def test_other_users_are_refused(tmp_path):
@@ -220,12 +286,26 @@ def test_changed_action_file_is_read_again_and_a_bad_one_is_ignored(tmp_path):
     'access = "read"\nargv = ["echo", "{x}"]\nparams.x = "("',
     'access = "read"\nargv = ["true"]\nsecrets = ["PATH"]',
     'access = "read"\nargv = ["true"]\nsecrets = ["LD_PRELOAD"]',
+    'access = "read"\nargv = ["true"]\nplain = ["PATH"]',
+    'access = "read"\nargv = ["true"]\nplain = ["LD_PRELOAD"]',
+    'access = "read"\nargv = ["true"]\nsecrets = ["API_KEY"]\nplain = ["API_KEY"]',
+    'access = "read"\nargv = ["true"]\nsecrets = ["API_KEY"]\nlabels = { UNKNOWN = "Key" }',
     'access = "read"\nargv = ["true"]\nenv = { LD_PRELOAD = "x" }',
     'access = "read"\nargv = ["true"]\nshell = true',
 ])
 def test_wrong_action_files_do_not_load(tmp_path, body):
     path = tmp_path / "a.toml"
     path.write_text(f"[actions.a]\n{body}\n")
+    with pytest.raises(ConfigError):
+        load_actions(path)
+
+
+def test_name_cannot_be_secret_and_plain_across_actions(tmp_path):
+    path = tmp_path / "a.toml"
+    path.write_text(
+        '[actions.one]\naccess = "read"\nargv = ["true"]\nsecrets = ["SHARED"]\n'
+        '[actions.two]\naccess = "read"\nargv = ["true"]\nplain = ["SHARED"]\n'
+    )
     with pytest.raises(ConfigError):
         load_actions(path)
 
@@ -249,6 +329,16 @@ def test_notifier_shows_each_request_one_time():
     again = notify.new_requests([{"id": "a"}], seen)
     assert [[i["id"] for i in x] for x in (first, second, third, again)] == [["a"], ["b"], [], ["a"]]
     assert notify.run(lambda: {"ok": False}, lambda item: None, sleep=lambda s: None, rounds=2) == 1
+
+
+@pytest.mark.parametrize("clicked", ["default", "review"])
+def test_notifier_click_opens_requests_view(monkeypatch, clicked):
+    import types
+    opened = []
+    monkeypatch.setattr(notify.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout=f"{clicked}\n"))
+    monkeypatch.setattr(notify.subprocess, "Popen", lambda cmd, **k: opened.append(cmd))
+    notify.show({"id": "abc", "kind": "grant", "summary": "grant demo.* on web1"})
+    assert opened == [[*notify.WINDOW, "--page=requests"]]
 
 
 def test_socket_round_trip_with_the_command(tmp_path, capsys, monkeypatch):

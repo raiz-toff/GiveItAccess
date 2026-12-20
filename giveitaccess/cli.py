@@ -3,6 +3,7 @@
     gia status [--actions]
     gia run ACTION [name=value ...] [--reason TEXT] [--wait SECONDS]
     gia request-grant --actions PATTERN... [--targets NAME...] --minutes N [--reason TEXT] [--wait SECONDS]
+    gia wait REQUEST_ID [--timeout SECONDS]
     gia result REQUEST_ID
 
 A read action runs at once. A write action runs at once when a grant covers
@@ -34,13 +35,20 @@ def _params(pairs: list[str]) -> dict[str, str]:
 
 
 def _wait(answer: dict[str, Any], seconds: int) -> dict[str, Any]:
-    end = time.time() + seconds
-    while answer.get("status") == "approval_required" and time.time() < end:
-        time.sleep(2)
-        later = client.call({"op": "result", "id": answer["request_id"]})
-        if later.get("status") != "pending":
-            return {**later, "request_id": answer["request_id"]}
-    return answer
+    if answer.get("status") != "approval_required" or seconds <= 0:
+        return answer
+    later = client.call({"op": "wait", "id": answer["request_id"], "timeout": seconds})
+    if later.get("error") == "unknown op 'wait'":
+        end = time.time() + seconds
+        while time.time() < end:
+            time.sleep(2)
+            later = client.call({"op": "result", "id": answer["request_id"]})
+            if later.get("status") != "pending":
+                return {**later, "request_id": answer["request_id"]}
+        return answer
+    if later.get("status") == "pending":
+        return answer
+    return {**later, "request_id": answer["request_id"]}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -58,6 +66,9 @@ def main(argv: list[str] | None = None) -> int:
     for item in (run, grant):
         item.add_argument("--reason", default="", help="shown to the person who approves")
         item.add_argument("--wait", type=int, default=0, help="seconds to wait for the person")
+    wait_cmd = sub.add_parser("wait")
+    wait_cmd.add_argument("id")
+    wait_cmd.add_argument("--timeout", type=int, default=None, help="seconds to wait for a decision")
     sub.add_parser("result").add_argument("id")
     args = parser.parse_args(argv)
     try:
@@ -70,6 +81,11 @@ def main(argv: list[str] | None = None) -> int:
             answer = _wait(client.call({"op": "request_grant", "actions": args.actions, "targets": args.targets,
                                         "minutes": args.minutes, "reason": args.reason, "note": args.reason}),
                            args.wait)
+        elif args.command == "wait":
+            req: dict[str, Any] = {"op": "wait", "id": args.id}
+            if args.timeout is not None:
+                req["timeout"] = args.timeout
+            answer = client.call(req)
         else:
             answer = client.call({"op": "result", "id": args.id})
     except (OSError, json.JSONDecodeError) as err:
