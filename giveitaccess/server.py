@@ -31,6 +31,7 @@ import threading
 import time
 import tomllib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -160,6 +161,292 @@ class SecretStore:
         return int((time.time() - path.stat().st_mtime) // 86400) if path.is_file() else None
 
 
+class BitwardenStore:
+    """Bitwarden Secrets Manager backend powered by the official `bws` CLI.
+
+    Uses a scoped machine account access token (read from ``token_file``) so
+    the broker fetches secrets on demand without interactive logins or copies
+    written to disk. The token is passed only to the ``bws`` subprocess and
+    never to action commands.
+    """
+
+    backend = "bitwarden"
+
+    def __init__(self, *, token_file: Path, project_id: str | None = None, server_url: str | None = None,
+                 bws_bin: str = "bws", timeout: int = 30) -> None:
+        self.token_file = Path(token_file)
+        self.project_id = project_id or None
+        self.server_url = server_url or None
+        self.bws_bin = bws_bin
+        self.timeout = timeout
+        if not self.token_file.is_file():
+            raise ConfigError(f"Bitwarden token file not found: {self.token_file}")
+        token = self.token_file.read_text(encoding="utf-8").strip()
+        if not token:
+            raise ConfigError(f"Bitwarden token file is empty: {self.token_file}")
+        self._token = token
+
+    def _run(self, args: list[str]) -> str:
+        cmd = [self.bws_bin]
+        if self.server_url:
+            cmd.extend(["--server-url", self.server_url])
+        cmd.extend(["--output", "json", *args])
+        env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+               "BWS_ACCESS_TOKEN": self._token}
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=self.timeout,
+                                  stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as err:
+            raise RuntimeError("Bitwarden CLI timed out") from err
+        except OSError as err:
+            raise RuntimeError(f"Bitwarden CLI could not start: {err.strerror}") from err
+        if proc.returncode != 0:
+            raise RuntimeError("Bitwarden CLI failed")
+        return proc.stdout
+
+    def _list(self) -> list[dict[str, Any]]:
+        args = ["secret", "list"]
+        if self.project_id:
+            args.append(self.project_id)
+        data = json.loads(self._run(args) or "[]")
+        return data if isinstance(data, list) else []
+
+    def _find(self, name: str) -> dict[str, Any] | None:
+        if not SECRET.fullmatch(name):
+            raise RequestError(f"{name!r} is not a secret name")
+        for item in self._list():
+            if item.get("key") == name:
+                return item
+        return None
+
+    def get(self, name: str) -> str | None:
+        item = self._find(name)
+        value = item.get("value") if item else None
+        return value if isinstance(value, str) else None
+
+    def set(self, name: str, value: str) -> None:
+        if not SECRET.fullmatch(name):
+            raise RequestError(f"{name!r} is not a secret name")
+        existing = self._find(name)
+        if existing and existing.get("id"):
+            self._run(["secret", "edit", "--value", value, str(existing["id"])])
+            return
+        if not self.project_id:
+            raise RequestError("bws_project_id must be set to create new secrets in Bitwarden")
+        self._run(["secret", "create", name, value, self.project_id])
+
+    def delete(self, name: str) -> None:
+        existing = self._find(name)
+        if existing and existing.get("id"):
+            self._run(["secret", "delete", str(existing["id"])])
+
+    def age_days(self, name: str) -> int | None:
+        item = self._find(name)
+        if not item:
+            return None
+        stamp = item.get("revisionDate") or item.get("creationDate")
+        if not isinstance(stamp, str):
+            return 0
+        try:
+            dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            return max(0, int((datetime.now(timezone.utc) - dt).total_seconds() // 86400))
+        except ValueError:
+            return 0
+
+
+class VaultStore:
+    """HashiCorp Vault KV v2 backend powered by the official `vault` CLI.
+
+    Reads a scoped token from ``token_file`` and passes ``VAULT_ADDR`` and
+    ``VAULT_TOKEN`` only to the ``vault`` subprocess. Secrets live at
+    ``<mount>/<path>/<NAME>`` with field ``value``.
+    """
+
+    backend = "vault"
+
+    def __init__(self, *, addr: str, token_file: Path, mount: str = "secret", path: str = "giveitaccess",
+                 namespace: str | None = None, vault_bin: str = "vault", timeout: int = 30) -> None:
+        self.addr = addr
+        self.token_file = Path(token_file)
+        self.mount = mount.strip("/")
+        self.path = path.strip("/")
+        self.namespace = namespace or None
+        self.vault_bin = vault_bin
+        self.timeout = timeout
+        if not self.addr:
+            raise ConfigError("vault_addr must be set for the vault secret backend")
+        if not self.token_file.is_file():
+            raise ConfigError(f"Vault token file not found: {self.token_file}")
+        token = self.token_file.read_text(encoding="utf-8").strip()
+        if not token:
+            raise ConfigError(f"Vault token file is empty: {self.token_file}")
+        self._token = token
+
+    def _target(self, name: str) -> str:
+        if not SECRET.fullmatch(name):
+            raise RequestError(f"{name!r} is not a secret name")
+        return f"{self.mount}/{self.path}/{name}" if self.path else f"{self.mount}/{name}"
+
+    def _run(self, args: list[str], *, allow_missing: bool = False) -> str | None:
+        env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+               "VAULT_ADDR": self.addr, "VAULT_TOKEN": self._token}
+        if self.namespace:
+            env["VAULT_NAMESPACE"] = self.namespace
+        try:
+            proc = subprocess.run([self.vault_bin, *args], env=env, capture_output=True, text=True,
+                                  timeout=self.timeout, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as err:
+            raise RuntimeError("Vault CLI timed out") from err
+        except OSError as err:
+            raise RuntimeError(f"Vault CLI could not start: {err.strerror}") from err
+        if proc.returncode != 0:
+            if allow_missing and proc.returncode == 2:
+                return None
+            raise RuntimeError("Vault CLI failed")
+        return proc.stdout
+
+    def get(self, name: str) -> str | None:
+        out = self._run(["kv", "get", "-format=json", self._target(name)], allow_missing=True)
+        if not out:
+            return None
+        data = json.loads(out).get("data", {}).get("data", {})
+        value = data.get("value") if isinstance(data, dict) else None
+        return value if isinstance(value, str) else None
+
+    def set(self, name: str, value: str) -> None:
+        self._run(["kv", "put", self._target(name), f"value={value}"])
+
+    def delete(self, name: str) -> None:
+        self._run(["kv", "metadata", "delete", self._target(name)], allow_missing=True)
+
+    def age_days(self, name: str) -> int | None:
+        out = self._run(["kv", "get", "-format=json", self._target(name)], allow_missing=True)
+        if not out:
+            return None
+        stamp = json.loads(out).get("data", {}).get("metadata", {}).get("created_time")
+        if not isinstance(stamp, str):
+            return 0
+        try:
+            dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            return max(0, int((datetime.now(timezone.utc) - dt).total_seconds() // 86400))
+        except ValueError:
+            return 0
+
+
+class AwsSecretsStore:
+    """AWS Secrets Manager backend powered by the official `aws` CLI.
+
+    Uses standard AWS credentials configured for the broker service user (such
+    as an IAM role or profile). Secrets are stored under ``<prefix><NAME>``.
+    """
+
+    backend = "aws"
+
+    def __init__(self, *, prefix: str = "giveitaccess/", region: str | None = None,
+                 aws_bin: str = "aws", timeout: int = 30) -> None:
+        self.prefix = prefix
+        self.region = region or None
+        self.aws_bin = aws_bin
+        self.timeout = timeout
+
+    def _secret_id(self, name: str) -> str:
+        if not SECRET.fullmatch(name):
+            raise RequestError(f"{name!r} is not a secret name")
+        return f"{self.prefix}{name}"
+
+    def _run(self, args: list[str], *, allow_missing: bool = False) -> str | None:
+        cmd = [self.aws_bin, "secretsmanager"]
+        if self.region:
+            cmd.extend(["--region", self.region])
+        cmd.extend([*args, "--output", "json"])
+        env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+        for key in ("HOME", "AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+                    "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_DEFAULT_REGION", "AWS_REGION"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                                  timeout=self.timeout, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as err:
+            raise RuntimeError("AWS CLI timed out") from err
+        except OSError as err:
+            raise RuntimeError(f"AWS CLI could not start: {err.strerror}") from err
+        if proc.returncode != 0:
+            if allow_missing and "ResourceNotFoundException" in (proc.stderr or ""):
+                return None
+            raise RuntimeError("AWS Secrets Manager CLI failed")
+        return proc.stdout
+
+    def get(self, name: str) -> str | None:
+        out = self._run(["get-secret-value", "--secret-id", self._secret_id(name)], allow_missing=True)
+        if not out:
+            return None
+        value = json.loads(out).get("SecretString")
+        return value if isinstance(value, str) else None
+
+    def set(self, name: str, value: str) -> None:
+        sid = self._secret_id(name)
+        exists = self._run(["describe-secret", "--secret-id", sid], allow_missing=True)
+        if exists is not None:
+            self._run(["put-secret-value", "--secret-id", sid, "--secret-string", value])
+        else:
+            self._run(["create-secret", "--name", sid, "--secret-string", value])
+
+    def delete(self, name: str) -> None:
+        self._run(["delete-secret", "--secret-id", self._secret_id(name), "--force-delete-without-recovery"],
+                  allow_missing=True)
+
+    def age_days(self, name: str) -> int | None:
+        out = self._run(["describe-secret", "--secret-id", self._secret_id(name)], allow_missing=True)
+        if not out:
+            return None
+        stamp = json.loads(out).get("LastChangedDate")
+        if isinstance(stamp, (int, float)):
+            return max(0, int((time.time() - stamp) // 86400))
+        if isinstance(stamp, str):
+            try:
+                dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                return max(0, int((datetime.now(timezone.utc) - dt).total_seconds() // 86400))
+            except ValueError:
+                return 0
+        return 0
+
+
+def _build_secret_store(cfg: dict[str, Any], state_dir: Path) -> Any:
+    backend = str(cfg.get("secret_backend", "auto"))
+    if backend == "bitwarden":
+        token_file = cfg.get("bws_token_file")
+        if not token_file:
+            raise ConfigError("'bws_token_file' is required when secret_backend = \"bitwarden\"")
+        return BitwardenStore(
+            token_file=Path(str(token_file)),
+            project_id=cfg.get("bws_project_id"),
+            server_url=cfg.get("bws_server_url"),
+            bws_bin=str(cfg.get("bws_bin", "bws")),
+        )
+    if backend == "vault":
+        token_file = cfg.get("vault_token_file")
+        if not token_file:
+            raise ConfigError("'vault_token_file' is required when secret_backend = \"vault\"")
+        return VaultStore(
+            addr=str(cfg.get("vault_addr", "")),
+            token_file=Path(str(token_file)),
+            mount=str(cfg.get("vault_mount", "secret")),
+            path=str(cfg.get("vault_path", "giveitaccess")),
+            namespace=cfg.get("vault_namespace"),
+            vault_bin=str(cfg.get("vault_bin", "vault")),
+        )
+    if backend == "aws":
+        return AwsSecretsStore(
+            prefix=str(cfg.get("aws_prefix", "giveitaccess/")),
+            region=cfg.get("aws_region"),
+            aws_bin=str(cfg.get("aws_bin", "aws")),
+        )
+    if backend not in ("auto", "systemd-creds", "plain"):
+        raise ConfigError(f"unknown secret_backend {backend!r}")
+    return SecretStore(state_dir / "secrets", backend)
+
+
 Runner = Callable[[list[str], dict[str, str], int], tuple[int, str]]
 
 
@@ -178,8 +465,8 @@ def run_command(argv: list[str], env: dict[str, str], timeout: int) -> tuple[int
 
 class Broker:
     def __init__(self, *, state_dir: Path, actions_file: Path, allowed_uids: list[int | str], authorizer: Any,
-                 runner: Runner | None = None, secret_backend: str = "auto", approval_minutes: int = 15,
-                 max_grant_minutes: int = 720) -> None:
+                 runner: Runner | None = None, secret_backend: str = "auto", secret_store: Any = None,
+                 approval_minutes: int = 15, max_grant_minutes: int = 720) -> None:
         self.state, self.actions_file = Path(state_dir), Path(actions_file)
         self.allowed_uids, self.authorizer = set(allowed_uids), authorizer
         self.runner = runner or run_command
@@ -187,7 +474,7 @@ class Broker:
         self.lock = threading.RLock()
         self._cond = threading.Condition(self.lock)
         self.state.mkdir(parents=True, exist_ok=True)
-        self.secrets = SecretStore(self.state / "secrets", secret_backend)
+        self.secrets = secret_store if secret_store is not None else SecretStore(self.state / "secrets", secret_backend)
         self._actions: dict[str, Action] = {}
         self._actions_stamp = 0.0
         self.actions_error = ""
@@ -626,10 +913,13 @@ def main(argv: list[str] | None = None) -> int:
             default_state = "/var/lib/giveitaccess"
             default_actions = "/etc/giveitaccess/actions.toml"
             default_sock = "/run/giveitaccess/broker.sock"
+        state_dir = Path(cfg.get("state_dir", default_state))
+        secret_store = _build_secret_store(cfg, state_dir)
         broker = Broker(
-            state_dir=Path(cfg.get("state_dir", default_state)),
+            state_dir=state_dir,
             actions_file=Path(cfg.get("actions_file", default_actions)),
             allowed_uids=_uids(cfg.get("allowed_users")), authorizer=authorizer,
+            secret_store=secret_store,
             approval_minutes=int(cfg.get("approval_minutes", 15)),
             max_grant_minutes=int(cfg.get("max_grant_minutes", 720)),
         )

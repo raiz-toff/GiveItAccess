@@ -131,6 +131,8 @@ The action file is the security boundary. A bad action gives the agent more than
 
 Secrets are encrypted with `systemd-creds` when it is available, with a key of this computer. If it is not available, each secret is a file that only the broker user can read. The window shows which of the two is in use.
 
+For organizations using **Bitwarden Secrets Manager**, **HashiCorp Vault**, or **AWS Secrets Manager**, see [docs/enterprise-secrets.md](docs/enterprise-secrets.md).
+
 ## Remove
 
 ```bash

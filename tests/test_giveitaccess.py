@@ -14,7 +14,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from giveitaccess import cli, client, notify  # noqa: E402
 from giveitaccess.actions import ConfigError, RequestError, load_actions  # noqa: E402
-from giveitaccess.server import Broker, Peer, run_command, serve  # noqa: E402
+from giveitaccess.server import (  # noqa: E402
+    AwsSecretsStore,
+    BitwardenStore,
+    Broker,
+    Peer,
+    VaultStore,
+    _build_secret_store,
+    run_command,
+    serve,
+)
 
 ME = Peer(pid=os.getpid(), uid=os.getuid())
 ACTIONS = '''
@@ -365,3 +374,116 @@ def test_skill_file_has_a_name_and_a_description():
     assert "name: giveitaccess" in head and "description: " in head
     for command in ("gia status --actions", "gia run ", "gia request-grant ", "gia result "):
         assert command in text
+
+
+def test_bitwarden_store_uses_bws_and_keeps_token_isolated(tmp_path, monkeypatch):
+    import types
+    token_file = tmp_path / "bws.token"
+    token_file.write_text("bws-machine-token\n")
+    calls = []
+
+    def fake_run(cmd, env=None, **_kwargs):
+        calls.append((cmd, env))
+        if cmd[-3:] == ["secret", "list", "proj-1"]:
+            return types.SimpleNamespace(
+                returncode=0, stderr="",
+                stdout=json.dumps([{"id": "s1", "key": "API_TOKEN", "value": "bw-secret",
+                                    "revisionDate": "2026-12-20T00:00:00Z"}]),
+            )
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("giveitaccess.server.subprocess.run", fake_run)
+    store = BitwardenStore(token_file=token_file, project_id="proj-1", server_url="https://vault.example.com")
+    assert store.get("API_TOKEN") == "bw-secret"
+    assert store.get("MISSING") is None
+    assert calls[0][0] == ["bws", "--server-url", "https://vault.example.com", "--output", "json",
+                           "secret", "list", "proj-1"]
+    assert calls[0][1]["BWS_ACCESS_TOKEN"] == "bws-machine-token"
+    store.set("API_TOKEN", "new-val")
+    assert calls[-1][0][-5:] == ["secret", "edit", "--value", "new-val", "s1"]
+    store.set("NEW_KEY", "created-val")
+    assert ["secret", "create", "NEW_KEY", "created-val", "proj-1"] == calls[-1][0][-5:]
+    store.delete("API_TOKEN")
+    assert calls[-1][0][-3:] == ["secret", "delete", "s1"]
+    assert isinstance(store.age_days("API_TOKEN"), int)
+
+
+def test_vault_store_reads_writes_and_deletes_kv_v2(tmp_path, monkeypatch):
+    import types
+    token_file = tmp_path / "vault.token"
+    token_file.write_text("hvs.scoped-token\n")
+    calls = []
+
+    def fake_run(cmd, env=None, **_kwargs):
+        calls.append((cmd, env))
+        if cmd[1:3] == ["kv", "get"] and cmd[-1].endswith("/API_TOKEN"):
+            return types.SimpleNamespace(
+                returncode=0, stderr="",
+                stdout=json.dumps({"data": {"data": {"value": "vault-secret"},
+                                            "metadata": {"created_time": "2026-12-20T00:00:00Z"}}}),
+            )
+        if cmd[1:3] == ["kv", "get"]:
+            return types.SimpleNamespace(returncode=2, stdout="", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("giveitaccess.server.subprocess.run", fake_run)
+    store = VaultStore(addr="https://vault.example.com:8200", token_file=token_file,
+                       mount="secret", path="giveitaccess", namespace="ops")
+    assert store.get("API_TOKEN") == "vault-secret"
+    assert store.get("MISSING") is None
+    assert calls[0][1]["VAULT_ADDR"] == "https://vault.example.com:8200"
+    assert calls[0][1]["VAULT_TOKEN"] == "hvs.scoped-token"
+    assert calls[0][1]["VAULT_NAMESPACE"] == "ops"
+    store.set("API_TOKEN", "updated")
+    assert calls[-1][0] == ["vault", "kv", "put", "secret/giveitaccess/API_TOKEN", "value=updated"]
+    store.delete("API_TOKEN")
+    assert calls[-1][0] == ["vault", "kv", "metadata", "delete", "secret/giveitaccess/API_TOKEN"]
+    assert isinstance(store.age_days("API_TOKEN"), int)
+
+
+def test_aws_secrets_store_reads_writes_and_deletes(monkeypatch):
+    import types
+    calls = []
+
+    def fake_run(cmd, env=None, **_kwargs):
+        calls.append(cmd)
+        if "get-secret-value" in cmd:
+            if "giveitaccess/API_TOKEN" in cmd:
+                return types.SimpleNamespace(returncode=0, stderr="",
+                                             stdout=json.dumps({"SecretString": "aws-secret"}))
+            return types.SimpleNamespace(returncode=254, stdout="", stderr="ResourceNotFoundException")
+        if "describe-secret" in cmd:
+            if "giveitaccess/API_TOKEN" in cmd:
+                return types.SimpleNamespace(returncode=0, stderr="",
+                                             stdout=json.dumps({"LastChangedDate": "2026-12-20T00:00:00Z"}))
+            return types.SimpleNamespace(returncode=254, stdout="", stderr="ResourceNotFoundException")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("giveitaccess.server.subprocess.run", fake_run)
+    store = AwsSecretsStore(prefix="giveitaccess/", region="us-east-1")
+    assert store.get("API_TOKEN") == "aws-secret"
+    assert store.get("MISSING") is None
+    assert "--region" in calls[0] and "us-east-1" in calls[0]
+    store.set("API_TOKEN", "updated")
+    assert "put-secret-value" in calls[-1]
+    store.set("NEW_KEY", "created")
+    assert "create-secret" in calls[-1]
+    store.delete("API_TOKEN")
+    assert "delete-secret" in calls[-1]
+    assert isinstance(store.age_days("API_TOKEN"), int)
+
+
+def test_build_secret_store_selects_and_validates_enterprise_backends(tmp_path):
+    bw_tok = tmp_path / "bw.token"
+    bw_tok.write_text("tok")
+    assert _build_secret_store({"secret_backend": "bitwarden", "bws_token_file": str(bw_tok)}, tmp_path).backend == "bitwarden"
+    v_tok = tmp_path / "v.token"
+    v_tok.write_text("tok")
+    assert _build_secret_store({"secret_backend": "vault", "vault_addr": "https://v", "vault_token_file": str(v_tok)}, tmp_path).backend == "vault"
+    assert _build_secret_store({"secret_backend": "aws"}, tmp_path).backend == "aws"
+    with pytest.raises(ConfigError):
+        _build_secret_store({"secret_backend": "bitwarden"}, tmp_path)
+    with pytest.raises(ConfigError):
+        _build_secret_store({"secret_backend": "vault"}, tmp_path)
+    with pytest.raises(ConfigError):
+        _build_secret_store({"secret_backend": "bogus"}, tmp_path)
