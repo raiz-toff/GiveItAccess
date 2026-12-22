@@ -14,6 +14,7 @@ import ctypes
 import json
 import os
 import threading
+import time
 from ctypes import wintypes
 from typing import Any
 
@@ -284,9 +285,26 @@ def dpapi_unprotect(ciphertext: bytes, entropy: bytes = b"") -> bytes:
 # ---- Windows Human Approval Authorizer (CredUI / Windows Hello) ------------
 class WindowsAuthorizer:
     """Prompts the user via the native Windows Security / Windows Hello dialog
-    (CredUIPromptForWindowsCredentialsW) to approve admin broker calls."""
+    (CredUIPromptForWindowsCredentialsW) to approve admin broker calls.
+
+    Caches a successful authorization per caller (PID + SID + exe) for
+    ``keep_seconds`` (default 300s, matching Linux Polkit ``auth_admin_keep``)
+    so the same GUI window does not re-prompt on every click.
+    """
+
+    def __init__(self, keep_seconds: int = 300) -> None:
+        self.keep_seconds = max(0, int(keep_seconds))
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[int, str, str], float] = {}
 
     def check(self, peer: Any) -> bool:
+        now = time.monotonic()
+        key = (int(peer.pid), str(peer.uid), get_process_exe(int(peer.pid)))
+        if self.keep_seconds > 0:
+            with self._lock:
+                self._cache = {k: exp for k, exp in self._cache.items() if exp > now}
+                if key in self._cache:
+                    return True
         try:
             credui = ctypes.windll.credui
         except OSError:
@@ -295,7 +313,7 @@ class WindowsAuthorizer:
         info.cbSize = ctypes.sizeof(CREDUI_INFOW)
         info.hwndParent = None
         info.pszCaptionText = "GiveItAccess Admin Approval"
-        info.pszMessageText = f"Confirm your identity to authorize broker admin call (PID {peer.pid})."
+        info.pszMessageText = f"Confirm your identity to unlock broker admin controls (PID {peer.pid})."
         info.hbmBanner = None
 
         auth_pkg = wintypes.ULONG(0)
@@ -320,7 +338,11 @@ class WindowsAuthorizer:
                 ctypes.windll.ole32.CoTaskMemFree(out_buf)
             except Exception:
                 pass
-        return rc == ERROR_SUCCESS
+        ok = rc == ERROR_SUCCESS
+        if ok and self.keep_seconds > 0:
+            with self._lock:
+                self._cache[key] = time.monotonic() + self.keep_seconds
+        return ok
 
 
 # ---- Named Pipe Client & Server --------------------------------------------
