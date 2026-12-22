@@ -20,7 +20,6 @@ import fnmatch
 import hashlib
 import json
 import os
-import pwd
 import secrets as pysecrets
 import shutil
 import socket
@@ -35,6 +34,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+if sys.platform != "win32":
+    import pwd
+
 from giveitaccess.actions import SECRET, Action, ConfigError, RequestError, load_actions
 
 ADMIN_ACTION = "io.github.giveitaccess.admin"
@@ -45,13 +47,18 @@ MAX_OUTPUT = 512 * 1024
 @dataclass(frozen=True)
 class Peer:
     pid: int
-    uid: int
+    uid: int | str
 
     def describe(self) -> dict[str, Any]:
-        try:
-            exe = os.readlink(f"/proc/{self.pid}/exe")
-        except OSError:
-            exe = "?"
+        if sys.platform == "win32":
+            from giveitaccess.win32_platform import get_process_exe
+
+            exe = get_process_exe(self.pid)
+        else:
+            try:
+                exe = os.readlink(f"/proc/{self.pid}/exe")
+            except OSError:
+                exe = "?"
         return {"pid": self.pid, "uid": self.uid, "exe": exe}
 
 
@@ -74,21 +81,25 @@ class PolkitAuthorizer:
 
 
 class SecretStore:
-    """One file per secret. With systemd-creds the value is encrypted with a
-    key of this computer and this user. If that is not available the file is
-    plain text that only the broker user can read."""
+    """One file per secret. Uses systemd-creds on Linux or Windows DPAPI on
+    Windows when available; falls back to plain files readable only by the
+    broker user/service account."""
 
     def __init__(self, directory: Path, backend: str = "auto") -> None:
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.dir, 0o700)
+        if sys.platform != "win32":
+            os.chmod(self.dir, 0o700)
         if backend == "auto":
-            backend = "systemd-creds" if self._systemd_ok() else "plain"
+            if sys.platform == "win32":
+                backend = "dpapi"
+            else:
+                backend = "systemd-creds" if self._systemd_ok() else "plain"
         self.backend = backend
 
     @staticmethod
     def _systemd_ok() -> bool:
-        if not shutil.which("systemd-creds"):
+        if sys.platform == "win32" or not shutil.which("systemd-creds"):
             return False
         try:
             probe = subprocess.run(["systemd-creds", "--user", "encrypt", "--name=probe", "-", "-"],
@@ -100,20 +111,28 @@ class SecretStore:
     def _path(self, name: str) -> Path:
         if not SECRET.fullmatch(name):
             raise RequestError(f"{name!r} is not a secret name")
-        return self.dir / f"{name}.{'cred' if self.backend == 'systemd-creds' else 'plain'}"
+        ext = {"systemd-creds": "cred", "dpapi": "dpapi"}.get(self.backend, "plain")
+        return self.dir / f"{name}.{ext}"
 
     def set(self, name: str, value: str) -> None:
-        path, data = self._path(name), value.encode()
+        path, data = self._path(name), value.encode("utf-8")
         if self.backend == "systemd-creds":
             proc = subprocess.run(["systemd-creds", "--user", "encrypt", f"--name={name}", "-", "-"],
                                   input=data, capture_output=True)
             if proc.returncode != 0:
                 raise RuntimeError("could not encrypt the secret")
             data = proc.stdout
+        elif self.backend == "dpapi":
+            from giveitaccess.win32_platform import dpapi_protect
+
+            data = dpapi_protect(data, entropy=name.encode("utf-8"))
         new = path.with_name(path.name + ".new")
-        fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+        if sys.platform == "win32":
+            new.write_bytes(data)
+        else:
+            fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
         os.replace(new, path)
 
     def get(self, name: str) -> str | None:
@@ -123,8 +142,15 @@ class SecretStore:
         if self.backend == "systemd-creds":
             proc = subprocess.run(["systemd-creds", "--user", "decrypt", f"--name={name}", str(path), "-"],
                                   capture_output=True)
-            return proc.stdout.decode() if proc.returncode == 0 else None
-        return path.read_text()
+            return proc.stdout.decode("utf-8") if proc.returncode == 0 else None
+        if self.backend == "dpapi":
+            from giveitaccess.win32_platform import dpapi_unprotect
+
+            try:
+                return dpapi_unprotect(path.read_bytes(), entropy=name.encode("utf-8")).decode("utf-8")
+            except OSError:
+                return None
+        return path.read_text(encoding="utf-8")
 
     def delete(self, name: str) -> None:
         self._path(name).unlink(missing_ok=True)
@@ -138,8 +164,9 @@ Runner = Callable[[list[str], dict[str, str], int], tuple[int, str]]
 
 
 def run_command(argv: list[str], env: dict[str, str], timeout: int) -> tuple[int, str]:
+    default_cwd = env.get("HOME", str(Path.home()) if sys.platform == "win32" else "/")
     try:
-        proc = subprocess.run(argv, env=env, cwd=env.get("HOME", "/"), capture_output=True, text=True,
+        proc = subprocess.run(argv, env=env, cwd=default_cwd, capture_output=True, text=True,
                               errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return 124, f"The action did not finish in {timeout} seconds."
@@ -150,7 +177,7 @@ def run_command(argv: list[str], env: dict[str, str], timeout: int) -> tuple[int
 
 
 class Broker:
-    def __init__(self, *, state_dir: Path, actions_file: Path, allowed_uids: list[int], authorizer: Any,
+    def __init__(self, *, state_dir: Path, actions_file: Path, allowed_uids: list[int | str], authorizer: Any,
                  runner: Runner | None = None, secret_backend: str = "auto", approval_minutes: int = 15,
                  max_grant_minutes: int = 720) -> None:
         self.state, self.actions_file = Path(state_dir), Path(actions_file)
@@ -226,8 +253,20 @@ class Broker:
 
     # ---- running -------------------------------------------------------------
     def _execute(self, action: Action, argv: list[str]) -> dict[str, Any]:
-        env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.state),
-               "LANG": "C.UTF-8", "GIVEITACCESS_ACTION": action.name, **action.env}
+        if sys.platform == "win32":
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+                "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+                "PATHEXT": os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+                "HOME": str(self.state),
+                "USERPROFILE": str(self.state),
+                "GIVEITACCESS_ACTION": action.name,
+                **action.env,
+            }
+        else:
+            env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(self.state),
+                   "LANG": "C.UTF-8", "GIVEITACCESS_ACTION": action.name, **action.env}
         values = []
         for name in action.secrets:
             value = self.secrets.get(name)
@@ -520,7 +559,12 @@ class Broker:
             return {"ok": False, "error": f"internal error: {type(err).__name__}"}
 
 
-def serve(broker: Broker, socket_path: Path) -> socketserver.ThreadingUnixStreamServer:
+def serve(broker: Broker, socket_path: Path | str) -> Any:
+    if sys.platform == "win32":
+        from giveitaccess.win32_platform import Win32PipeServer
+
+        return Win32PipeServer(broker, str(socket_path), Peer, MAX_REQUEST)
+
     class Handler(socketserver.StreamRequestHandler):
         def handle(self) -> None:
             creds = self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
@@ -539,10 +583,19 @@ def serve(broker: Broker, socket_path: Path) -> socketserver.ThreadingUnixStream
     return server
 
 
-def _uids(names: Any) -> list[int]:
+def _uids(names: Any) -> list[int | str]:
     if not isinstance(names, list) or not names:
         raise ConfigError("'allowed_users' must list one user or more")
-    out = []
+    out: list[int | str] = []
+    if sys.platform == "win32":
+        from giveitaccess.win32_platform import lookup_account_sid
+
+        for name in names:
+            try:
+                out.append(lookup_account_sid(str(name)))
+            except KeyError as err:
+                raise ConfigError(f"user {name!r} does not exist") from err
+        return out
     for name in names:
         try:
             out.append(name if isinstance(name, int) and not isinstance(name, bool) else pwd.getpwnam(str(name)).pw_uid)
@@ -552,23 +605,38 @@ def _uids(names: Any) -> list[int]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    is_win = sys.platform == "win32"
+    default_cfg = Path(r"C:\ProgramData\GiveItAccess\config.toml") if is_win else Path("/etc/giveitaccess/config.toml")
     parser = argparse.ArgumentParser(description="GiveItAccess broker service")
-    parser.add_argument("--config", type=Path, default=Path("/etc/giveitaccess/config.toml"))
+    parser.add_argument("--config", type=Path, default=default_cfg)
     args = parser.parse_args(argv)
-    if os.geteuid() == 0:
+    if not is_win and os.geteuid() == 0:
         sys.exit("The broker must not run as root.")
     try:
         cfg = tomllib.loads(args.config.read_text(encoding="utf-8"))
+        if is_win:
+            from giveitaccess.win32_platform import WindowsAuthorizer
+
+            authorizer: Any = WindowsAuthorizer()
+            default_state = r"C:\ProgramData\GiveItAccess\state"
+            default_actions = r"C:\ProgramData\GiveItAccess\actions.toml"
+            default_sock = r"\\.\pipe\giveitaccess"
+        else:
+            authorizer = PolkitAuthorizer()
+            default_state = "/var/lib/giveitaccess"
+            default_actions = "/etc/giveitaccess/actions.toml"
+            default_sock = "/run/giveitaccess/broker.sock"
         broker = Broker(
-            state_dir=Path(cfg.get("state_dir", "/var/lib/giveitaccess")),
-            actions_file=Path(cfg.get("actions_file", "/etc/giveitaccess/actions.toml")),
-            allowed_uids=_uids(cfg.get("allowed_users")), authorizer=PolkitAuthorizer(),
+            state_dir=Path(cfg.get("state_dir", default_state)),
+            actions_file=Path(cfg.get("actions_file", default_actions)),
+            allowed_uids=_uids(cfg.get("allowed_users")), authorizer=authorizer,
             approval_minutes=int(cfg.get("approval_minutes", 15)),
             max_grant_minutes=int(cfg.get("max_grant_minutes", 720)),
         )
     except (OSError, tomllib.TOMLDecodeError, ConfigError, ValueError) as err:
         sys.exit(f"Configuration error: {err}")
-    server = serve(broker, Path(cfg.get("socket", "/run/giveitaccess/broker.sock")))
+    endpoint = cfg.get("socket", default_sock)
+    server = serve(broker, endpoint if is_win else Path(endpoint))
     print(f"ready: {len(broker.actions())} actions, secrets stored with {broker.secrets.backend}", flush=True)
     server.serve_forever()
     return 0
