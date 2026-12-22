@@ -288,11 +288,11 @@ class WindowsAuthorizer:
     (CredUIPromptForWindowsCredentialsW) to approve admin broker calls.
 
     Caches a successful authorization per caller (PID + SID + exe) for
-    ``keep_seconds`` (default 300s, matching Linux Polkit ``auth_admin_keep``)
-    so the same GUI window does not re-prompt on every click.
+    ``keep_seconds`` (default 1800s / 30 min) so the same GUI window does not
+    re-prompt on every click or save.
     """
 
-    def __init__(self, keep_seconds: int = 300) -> None:
+    def __init__(self, keep_seconds: int = 1800) -> None:
         self.keep_seconds = max(0, int(keep_seconds))
         self._lock = threading.Lock()
         self._cache: dict[tuple[int, str, str], float] = {}
